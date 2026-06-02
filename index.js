@@ -1,6 +1,8 @@
 const express = require('express')
 const jwt = require('jsonwebtoken')
 const { authMiddleware } = require("./middleware")
+const { userModel, organizationModel } = require("./model")
+
 
 let USER_ID = 1;
 let ORG_ID = 1;
@@ -8,55 +10,45 @@ let BOARD_ID = 1;
 let ISSUE_ID = 1;
 
 const USERS = []
-const ORGANIZATIONS = [{
-    id: 1,
-    title: "something",
-    description: "something descriptive",
-    admin: 1,
-    members: [2]
-}]
-const BOARDS = [{
-    id: 1,
-    title: "bord title",
-    organizationId: 1
-}]
-
-const ISSUES = [{
-    id: 1,
-    title: "issue 1",
-    boardId: 1,
-    state: "open"
-}]
+const ORGANIZATIONS = []
+const BOARDS = []
+const ISSUES = []
 
 const app = express()
 app.use(express.json())
 
 //CREATE
-app.post("/signup", (req, res) => {
+app.post("/signup", async (req, res) => {
     const username = req.body.username;
     const password = req.body.password;
 
-    const userExsist = USERS.find(user => user.username === username);
+
+    const userExsist = await userModel.findOne({
+        username: username,
+    })
     if (userExsist) {
         return res.status(401).json({
             message: "user alreday exsist"
         })
     }
-    USERS.push({
-        id: USER_ID++,
-        username,
-        password
+    const newUser = userModel.create({
+        username: username,
+        password: password
     })
     res.status(201).json({
+        id: newUser._id,
         message: "user created successfully"
     })
 
 })
-app.post("/signin", (req, res) => {
+app.post("/signin", async (req, res) => {
     const username = req.body.username;
     const password = req.body.password;
 
-    const userExsist = USERS.find(user => user.username === username && user.password === password);
+    const userExsist = await userModel.findOne({
+        username: username,
+        password: password
+    })
     if (!userExsist) {
         return res.status(403).json({
             message: "incorrect credentials"
@@ -70,48 +62,59 @@ app.post("/signin", (req, res) => {
         token
     })
 })
-app.post("/organization", authMiddleware, (req, res) => {
+app.post("/organization", authMiddleware, async (req, res) => {
     const user = req.userId;
-    ORGANIZATIONS.push({
-        id: ORG_ID++,
+
+    const newOrganization = await organizationModel.create({
         title: req.body.title,
         description: req.body.description,
         admin: user,
         members: []
     })
+
     res.status(200).json({
         message: "org created",
-        id: ORG_ID - 1,
+        id: newOrganization._id,
     })
 
 })
-app.post("/add-member-org", authMiddleware, (req, res) => {
+app.post("/add-member-org", authMiddleware, async (req, res) => {
     const userId = req.userId;
     const orgId = req.body.orgId;
-    const memberId = req.body.memberId;
+    const membername = req.body.memberUserName;
 
-    const org = ORGANIZATIONS.find(o => o.id === orgId);
+    const organization = await organizationModel.findOne({
+        _id: orgId,
+    })
 
-    if (!org || org.admin !== userId) {
+    if (!organization || organization.admin.toString() !== userId) {
         return res.status(403).json({
             message: "either org doeq not exsist or you are not admin"
         })
     }
-    const member = USERS.find(user => user.id === memberId);
 
-    if (!member) {
+    const memberUser = await userModel.findOne({
+        username: membername,
+    })
+    if (!memberUser) {
         return res.status(404).json({
-            message: "member not found"
+            message: "no user exists with that username"
         })
     }
-
-    if (org.members.includes(memberId)) {
+    if (organization.members.includes(memberUser._id)) {
         return res.status(400).json({
             message: "member already exists in organization"
         })
     }
 
-    org.members.push(memberId);
+    await organizationModel.updateOne({
+        _id: orgId
+    }, {
+        $push: {
+            members: memberUser._id
+        }
+    })
+
     res.status(200).json({
         message: "member added successfully"
     })
@@ -127,30 +130,33 @@ app.post("/issue", (req, res) => {
 })
 
 //GET ENDPOINTS
-app.get("/organizations", authMiddleware, (req, res) => {
+app.get("/organizations", authMiddleware, async(req, res) => {
     const userId = req.userId;
-    const orgId = parseInt(req.query.orgId);
+    const orgId = req.query.orgId;
 
-    const org = ORGANIZATIONS.find(o => o.id === orgId);
+    const organization = await organizationModel.findOne({
+        _id: orgId,
+    })
 
-    console.log("userId:", userId, "orgId:", orgId, "org:", org, "org.admin:", org?.admin);
+    console.log("userId:", userId, "orgId:", orgId, "org:", organization, "org.admin:", organization?.admin);
 
-    if (!org || org.admin !== userId) {
+    if (!organization || organization.admin.toString() !== userId) {
         return res.status(403).json({
             message: "either org doeq not exsist or you are not admin",
-            debug: { userId, orgId, orgFound: !!org, isAdmin: org?.admin === userId }
+            debug: { userId, orgId, orgFound: !!organization, isAdmin: organization?.admin.toString() === userId }
         })
     }
+    const memebers = await userModel.find({
+        _id: organization.members
+    })
     res.status(200).json({
         organization: {
-            ...org,
-            members: org.members.map(memberId => {
-                const user = USERS.find(u => u.id === memberId);
-                return {
-                    id: user.id,
-                    username: user.username
-                }
-            })
+            title: organization.title,
+            description: organization.description,
+            members: memebers.map(member => ({
+                username: member.username,
+                id: member._id
+            }))
         }
     })
 
@@ -172,19 +178,24 @@ app.put("/issues", (req, res) => {
 })
 
 //DELETE
-app.delete("/members", authMiddleware, (req, res) => {
+app.delete("/members", authMiddleware, async (req, res) => {
     const userId = req.userId;
     const orgId = req.body.orgId;
-    const memberId = req.body.memberId;
+    const membername = req.body.memberUserName;
 
-    const org = ORGANIZATIONS.find(o => o.id === orgId);
+    const organization = await organizationModel.findOne({
+        _id: orgId, 
 
-    if (!org || org.admin !== userId) {
+    })
+
+    if (!organization || organization.admin.toString() !== userId) {
         return res.status(403).json({
             message: "either org doeq not exsist or you are not admin"
         })
     }
-    const member = USERS.find(u => u.id === memberId);
+    const member =await userModel.findOne({
+        username: membername,
+    })  
 
     if (!member) {
         return res.status(404).json({
@@ -192,7 +203,13 @@ app.delete("/members", authMiddleware, (req, res) => {
         })
     }
 
-    org.members = org.members.filter(m => m !== memberId);
+    await organizationModel.updateOne({
+        _id: orgId
+    }, {
+        $pullAll: {
+            members: [member._id]
+        }
+    })
     res.status(200).json({
         message: "member removed successfully"
     })
